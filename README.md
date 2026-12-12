@@ -172,6 +172,27 @@ curl -I https://your-domain
 systemctl status sing-box haproxy
 ```
 
+### Branch `singbox-mod` — core Rust (onering-server)
+
+Branch ini mengganti binary sing-box dengan **onering-server** (core Rust,
+ditulis di project NeoVPN) langsung dari `dist/`:
+
+```bash
+bash -c "$(curl -sL https://raw.githubusercontent.com/masjeho2/singbox-bot/refs/heads/singbox-mod/install-singbox-wg.sh)"
+```
+
+| Aspek | `main` (sing-box) | `singbox-mod` (core) |
+|---|---|---|
+| Binary | `sing-box` 72 MB (x86_64) | `dist/onering-server-linux-{amd64,arm64}` (~3 MB, static) |
+| Agent API 3030 | `api-server.js` via PM2 | **di dalam core** (`--api 127.0.0.1:3030`) |
+| Key panel | digenerate api-server.js | `/root/api/.server.key` (sama; dibaca core) |
+| Node.js/PM2 | dipasang | tidak diperlukan |
+| `sing-box check` | binary asli | didukung (diagnosa saat start gagal) |
+| Statistik kuota | V2Ray API 8080 | sama (format `user>>>NAME>>>traffic>>>uplink`) |
+
+Endpoint, path (`/<prefix>/vmess`, `<prefix>-vless-grpc`, dst), HAProxy, dan
+WireGuard tidak berubah — panel melihat server yang sama.
+
 ---
 
 ## 🐛 Troubleshooting
