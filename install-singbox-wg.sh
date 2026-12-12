@@ -22,6 +22,11 @@
 #                    Opsi: --nat | --public
 #                    (atau env VPS_TYPE=nat|public)
 #  - grpcurl tetap dipasang (wajib untuk statistik kuota bot).
+#  - CORE: binary yang dipasang adalah onering-server (Rust, branch
+#    `singbox-mod`) — pengganti drop-in sing-box, native amd64/arm64.
+#    Agent API 3030 berjalan DI DALAM core (tidak lagi api-server.js/PM2);
+#    key tetap dibaca dari /root/api/.server.key milik api-server.js lama.
+#    Karena itu langkah Node.js/PM2 dihapus dari alur instalasi.
 #  - WireGuard (/etc/wireguard/wg0.conf). Isian: IP publik VPS, port, public key
 #    VPS publik, IP WG (NAT & publik), private key NAT (kosong = generate).
 #    Bisa lewat prompt, env, atau argumen (--wg-endpoint, --wg-pubkey, dst).
@@ -44,7 +49,7 @@ MG='\e[35;1m'
 DM='\e[2m'
 
 # URL Raw dari repositori GitHub (masih dipakai utk binary, service, proto, API)
-REPO_URL="https://raw.githubusercontent.com/masjeho2/singbox-bot/main"
+REPO_URL="https://raw.githubusercontent.com/masjeho2/singbox-bot/singbox-mod"
 
 # Versi grpcurl yang dipasang
 GRPCURL_VERSION="1.9.1"
@@ -101,7 +106,7 @@ ACME_BIN="$HOME/.acme.sh/acme.sh"
 start_time=$(date +%s)
 
 LOG_FILE="/var/log/singbox-installer.log"
-TOTAL_STEPS=16
+TOTAL_STEPS=14
 STEP_NO=0
 
 log_message() {
@@ -439,9 +444,9 @@ print_summary() {
         printf "  %-12s %b\n" "wireguard" "$(svc_status wg-quick@wg0)"
     fi
     if ss -ltn 2>/dev/null | grep -q ':3030 '; then
-        printf "  %-12s %b\n" "api (pm2)" "${GB}● aktif${NC}"
+        printf "  %-12s %b\n" "agent api" "${GB}● aktif (dalam core)${NC}"
     else
-        printf "  %-12s %b\n" "api (pm2)" "${RB}● tidak aktif${NC}"
+        printf "  %-12s %b\n" "agent api" "${RB}● tidak aktif${NC}"
     fi
 
     section "FILE PENTING"
@@ -503,8 +508,22 @@ setup_directories() {
 }
 
 fetch_singbox_files() {
-    wget -q -O /usr/bin/sing-box "${REPO_URL}/sing-box"
-    chmod +x /usr/bin/sing-box
+    # Binary NATIF untuk arch VPS ini (dulu: satu binary x86_64 72 MB, arm64
+    # gagal). onering-server = core Rust pengganti sing-box di branch
+    # `singbox-mod`; tetap menerima argumen gaya sing-box (`-D ... run -c`).
+    local arch
+    case "$(uname -m)" in
+        x86_64)        arch="amd64" ;;
+        aarch64|arm64) arch="arm64" ;;
+        *)
+            log_message "ERROR" "Arsitektur $(uname -m) belum ada binary core-nya."
+            log_message "WARN"  "Pakai versi sing-box asli: bash install-singbox.sh"
+            exit 1
+            ;;
+    esac
+
+    wget -q -O /usr/bin/sing-box "${REPO_URL}/dist/onering-server-linux-${arch}"
+    chmod 0755 /usr/bin/sing-box
     wget -q -O /etc/systemd/system/sing-box.service "${REPO_URL}/sing-box.service"
 }
 
@@ -1228,25 +1247,15 @@ fetch_tools() {
     wget -q -O /root/protos/app/stats/config.proto "${REPO_URL}/protos/app/stats/config.proto"
     wget -q -O /root/protos/app/stats/command/command.proto "${REPO_URL}/protos/app/stats/command/command.proto"
     wget -q -O /root/protos/common/serial/typed_message.proto "${REPO_URL}/protos/common/serial/typed_message.proto"
-    # API server
-    wget -q -O /root/api/package.json "${REPO_URL}/package.json"
-    wget -q -O /root/api/api-server.js "${REPO_URL}/api-server.js"
-    chmod +x /root/api/api-server.js
-}
-
-install_api_deps() {
-    cd /root/api && npm install --silent
+    # api-server.js TIDAK diunduh lagi: agent API 3030 sudah ada di dalam core.
+    # /root/api/ tetap dibuat karena core menyimpan key di sana
+    # (/root/api/.server.key) — lokasi yang sama dengan api-server.js lama,
+    # supaya server yang sudah terdaftar di panel tidak perlu diubah.
 }
 
 setup_tools() {
     mkdir -p /root/protos/app/stats/command /root/protos/common/serial /root/api
-    run_quiet "Mengunduh menu, proto & API server" fetch_tools
-
-    if command -v node >/dev/null 2>&1; then
-        run_quiet "Memasang dependensi API server (npm)" install_api_deps
-    else
-        log_message "WARN" "Node.js tidak ditemukan, npm install dilewati"
-    fi
+    run_quiet "Mengunduh menu & proto grpcurl" fetch_tools
 }
 
 setup_cronjobs() {
@@ -1263,7 +1272,14 @@ verify_installation() {
     local all_ok=true
 
     if is_cmd_installed "sing-box"; then
-        log_message "OK" "sing-box terinstal: $(sing-box version 2>&1 | head -n1)"
+        # `sing-box version` bukan binary namespace core ini; pakai `check`
+        # (validasi config tanpa bind port) sebagai bukti binary bisa jalan.
+        if sing-box check -c /etc/sing-box/config.json >/dev/null 2>&1; then
+            log_message "OK" "sing-box (core onering-server) siap, config lolos cek."
+        else
+            log_message "WARN" "sing-box terpasang tapi config belum lolos cek:"
+            sing-box check -c /etc/sing-box/config.json 2>&1 | head -n 6 | sed 's/^/      /' || true
+        fi
     else
         log_message "ERROR" "sing-box TIDAK terinstal."
         all_ok=false
@@ -1307,17 +1323,10 @@ verify_installation() {
         all_ok=false
     fi
 
-    if [ -f "/root/api/api-server.js" ]; then
-        log_message "OK" "API server terinstal di /root/api/"
+    if ss -ltn 2>/dev/null | grep -q ':3030 '; then
+        log_message "OK" "Agent API 3030 (di dalam core) mendengarkan."
     else
-        log_message "ERROR" "API server TIDAK terinstal."
-        all_ok=false
-    fi
-
-    if [ -d "/root/api/node_modules" ]; then
-        log_message "OK" "API npm dependencies terinstall"
-    else
-        log_message "WARN" "API npm dependencies belum terinstall"
+        log_message "WARN" "Port 3030 belum mendengarkan; akan dicek lagi setelah layanan dijalankan."
     fi
 
     if [ "$all_ok" = false ]; then
@@ -1331,6 +1340,13 @@ start_api_pm2() {
     pm2 start api-server.js --name api
     pm2 save
     pm2 startup systemd -u root --hp /root >/dev/null 2>&1 || true
+}
+
+stop_api_pm2() {
+    # Hanya menghentikan proses PM2 lama. /root/api/.server.key TIDAK dihapus:
+    # core membacanya supaya server ini tetap memakai key yang sudah ada di panel.
+    pm2 delete api >/dev/null 2>&1 || true
+    pm2 save >/dev/null 2>&1 || true
 }
 
 finalize_installation() {
@@ -1359,10 +1375,17 @@ finalize_installation() {
     systemctl stop singbox-api 2>/dev/null || true
     systemctl disable singbox-api 2>/dev/null || true
 
+    # Agent API 3030 kini dijalankan DI DALAM core (--api 127.0.0.1:3030).
+    # api-server.js via PM2 dulu memegang port itu; kalau dibiarkan start,
+    # core gagal bind dan panel tidak bisa mengelola server. Key lama tetap
+    # dipakai: core membaca /root/api/.server.key yang dibuat api-server.js.
     if command -v pm2 >/dev/null 2>&1; then
-        run_quiet "Menjalankan API server (PM2)" start_api_pm2
+        run_quiet "Menghentikan API server lama (PM2) — port 3030 pindah ke core" stop_api_pm2
+    fi
+    if ss -ltn 2>/dev/null | grep -q ':3030 '; then
+        log_message "OK" "Agent API 3030 aktif (di dalam core sing-box)"
     else
-        log_message "WARN" "PM2 tidak ditemukan, API server tidak di-start otomatis"
+        log_message "WARN" "Port 3030 tidak mendengarkan. Cek: journalctl -u sing-box -n 20"
     fi
 }
 
@@ -1397,13 +1420,13 @@ main() {
         step "Memasang WireGuard";            install_wg
     fi
     step "Tuning jaringan (BBR)";              tune_system_performance
-    step "Memasang Node.js & PM2";             install_nodejs
-    step "Menyiapkan tools & API server";      setup_tools
+    step "Menyiapkan proto grpcurl";          setup_tools
     step "Menambahkan cron job";               setup_cronjobs
     step "Verifikasi komponen";                verify_installation
     step "Menjalankan layanan";                finalize_installation
 
     print_summary
+    show_api_key
     print_wg_snippets
     test_wg_tunnel
 
@@ -1412,6 +1435,29 @@ main() {
     if [[ "$answer" =~ ^[Yy]$ ]]; then
         reboot
     fi
+}
+
+# Cetak key agent API supaya bisa langsung dimasukkan ke panel
+# (Server -> Edit -> API Key). Key dibuat otomatis kalau belum ada.
+show_api_key() {
+    local key=""
+    [ -s /root/api/.server.key ] && key="$(tr -d '[:space:]' < /root/api/.server.key)"
+    if [ -z "$key" ]; then
+        # Core menulis key-nya ke file itu saat pertama start; cadangannya
+        # kotak 🔑 di journal.
+        key="$(journalctl -u sing-box -n 80 --no-pager 2>/dev/null \
+            | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' \
+            | tail -n1 || true)"
+    fi
+    section "API KEY PANEL  ${DM}(Server -> Edit -> API Key)${NC}"
+    if [ -n "$key" ]; then
+        echo -e "  ${YB}${key}${NC}  ${DM}(/root/api/.server.key)${NC}"
+    else
+        echo -e "  ${RB}(belum dibuat)${NC} — cek: journalctl -u sing-box | grep -A2 'API KEY'"
+    fi
+    echo ""
+    echo -e "  ${DM}Tes: curl -H 'X-API-Key: <key>' http://127.0.0.1:3030/api/ping${NC}"
+    echo ""
 }
 
 # Jalankan skrip (set INSTALL_SOURCE_ONLY=1 untuk hanya me-load fungsi, mis. untuk testing)
