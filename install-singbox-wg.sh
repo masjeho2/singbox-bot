@@ -1272,8 +1272,8 @@ verify_installation() {
     local all_ok=true
 
     if is_cmd_installed "sing-box"; then
-        # `sing-box version` bukan binary namespace core ini; pakai `check`
-        # (validasi config tanpa bind port) sebagai bukti binary bisa jalan.
+        # `check` = validasi config tanpa bind port; bukti terkuat binary
+        # cocok dengan config yang barusan ditulis skrip ini.
         if sing-box check -c /etc/sing-box/config.json >/dev/null 2>&1; then
             log_message "OK" "sing-box (core onering-server) siap, config lolos cek."
         else
